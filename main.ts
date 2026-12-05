@@ -50,6 +50,8 @@ interface IssueRec {
   mergedAt: string | null;
   mergeCommitSha: string | null;
   _json: string | null; // cached REST serialization
+  _buf: Buffer | null; // cached UTF-8 bytes of _json (see issueJsonCachedBuf)
+  _bufFor: string | null; // the exact _json string _buf was encoded from
 }
 
 interface Repo {
@@ -133,8 +135,9 @@ function sha1Hex(data: Buffer): string {
 }
 
 function hashObject(type: string, data: Buffer): string {
-  const header = Buffer.from(`${type} ${data.length}\0`, 'utf8');
-  return sha1Hex(Buffer.concat([header, data]));
+  // Hash header and data as two updates: the same digest as hashing their
+  // concatenation, without allocating the concatenated copy.
+  return createHash('sha1').update(`${type} ${data.length}\0`, 'utf8').update(data).digest('hex');
 }
 
 function b64encode(text: string): string {
@@ -734,19 +737,21 @@ function advertisedRefs(repo: Repo): { oid: string; name: string; peeled?: strin
   return out;
 }
 
+/** The protocol-v2 capability advertisement: identical bytes for every repo. */
+const V2_ADVERTISEMENT = Buffer.concat([
+  pktLine('version 2\n'),
+  pktLine(`agent=${GIT_AGENT}\n`),
+  pktLine('ls-refs\n'),
+  pktLine('fetch=shallow\n'),
+  pktLine('object-format=sha1\n'),
+  PKT_FLUSH,
+]);
+
 function handleInfoRefs(repo: Repo, service: string, isV2: boolean, res: ServerResponse): void {
   const contentType = `application/x-${service}-advertisement`;
   if (service === 'git-upload-pack' && isV2) {
-    const body = Buffer.concat([
-      pktLine('version 2\n'),
-      pktLine(`agent=${GIT_AGENT}\n`),
-      pktLine('ls-refs\n'),
-      pktLine('fetch=shallow\n'),
-      pktLine('object-format=sha1\n'),
-      PKT_FLUSH,
-    ]);
     res.writeHead(200, { 'Content-Type': contentType, 'X-GitHub-Request-Id': nextRequestId() });
-    res.end(body);
+    res.end(V2_ADVERTISEMENT);
     return;
   }
   const caps =
@@ -797,10 +802,17 @@ interface FetchPlan {
  * so a computed pack stays valid for its request signature forever. Cache the last few
  * dozen: a burst of identical shallow clones then builds its pack exactly once.
  */
-const packCache = new Map<string, { pack: Buffer; shallowLines: string[] }>();
+interface PackCacheEntry {
+  pack: Buffer;
+  shallowLines: string[];
+  /** The pack framed as sideband packets plus the closing flush, built once. */
+  banded?: Buffer;
+}
+
+const packCache = new Map<string, PackCacheEntry>();
 
 /** Compute the pack and shallow lines a fetch request earns. */
-function planFetch(repo: Repo, plan: FetchPlan): { pack: Buffer; shallowLines: string[] } {
+function planFetch(repo: Repo, plan: FetchPlan): PackCacheEntry {
   const cacheKey = `${repo.name}|${plan.wants.join(',')}|${plan.haves.join(',')}|${plan.shallow.join(',')}|${plan.depth}`;
   const cached = packCache.get(cacheKey);
   if (cached) return cached;
@@ -811,6 +823,14 @@ function planFetch(repo: Repo, plan: FetchPlan): { pack: Buffer; shallowLines: s
   }
   packCache.set(cacheKey, result);
   return result;
+}
+
+/** A cached entry's sideband tail: its pack framed once, reused by every identical fetch. */
+function bandedTail(entry: PackCacheEntry): Buffer {
+  if (entry.banded === undefined) {
+    entry.banded = Buffer.concat([...sidebandPackets(entry.pack), PKT_FLUSH]);
+  }
+  return entry.banded;
 }
 
 function computeFetch(repo: Repo, plan: FetchPlan): { pack: Buffer; shallowLines: string[] } {
@@ -879,7 +899,8 @@ function handleUploadPackV2(repo: Repo, body: Buffer, res: ServerResponse): void
       else if (line.startsWith('shallow ')) plan.shallow.push(line.slice(8).trim());
       else if (line.startsWith('deepen ')) plan.depth = parseInt(line.slice(7).trim(), 10);
     }
-    const { pack, shallowLines } = planFetch(repo, plan);
+    const fetched = planFetch(repo, plan);
+    const { shallowLines } = fetched;
     const parts: Buffer[] = [pktLine('acknowledgments\n')];
     const common = plan.haves.filter((oid) => repo.objects.has(oid));
     if (common.length === 0) parts.push(pktLine('NAK\n'));
@@ -891,8 +912,7 @@ function handleUploadPackV2(repo: Repo, body: Buffer, res: ServerResponse): void
       parts.push(PKT_FLUSH);
     }
     parts.push(pktLine('packfile\n'));
-    parts.push(...sidebandPackets(pack));
-    parts.push(PKT_FLUSH);
+    parts.push(bandedTail(fetched));
     res.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-result', 'X-GitHub-Request-Id': nextRequestId() });
     res.end(Buffer.concat(parts));
     return;
@@ -911,12 +931,12 @@ function handleUploadPackV0(repo: Repo, body: Buffer, res: ServerResponse): void
     else if (line.startsWith('shallow ')) plan.shallow.push(line.slice(8).trim());
     else if (line.startsWith('deepen ')) plan.depth = parseInt(line.slice(7).trim(), 10);
   }
-  const { pack, shallowLines } = planFetch(repo, plan);
+  const fetched = planFetch(repo, plan);
+  const { shallowLines } = fetched;
   const parts: Buffer[] = [];
   for (const line of shallowLines) parts.push(pktLine(`${line}\n`));
   parts.push(pktLine('NAK\n'));
-  parts.push(...sidebandPackets(pack));
-  parts.push(PKT_FLUSH);
+  parts.push(bandedTail(fetched));
   res.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-result', 'X-GitHub-Request-Id': nextRequestId() });
   res.end(Buffer.concat(parts));
 }
@@ -1024,6 +1044,8 @@ function createIssueRec(repo: Repo, title: string, body: string, labels: string[
     mergedAt: null,
     mergeCommitSha: null,
     _json: null,
+    _buf: null,
+    _bufFor: null,
   };
   repo.issues.set(issue.number, issue);
   return issue;
@@ -1203,6 +1225,7 @@ function repoJsonCached(repo: Repo): string {
 
 function issueJson(repo: Repo, issue: IssueRec): Record<string, unknown> {
   const login = ownerLogin();
+  const stamp = new Date(1_704_067_200_000 + issue.seq * 1000).toISOString();
   const base: Record<string, unknown> = {
     id: issue.id,
     node_id: globalId(issue.isPR ? 'PullRequest' : 'Issue', repo.id, issue.number),
@@ -1213,8 +1236,8 @@ function issueJson(repo: Repo, issue: IssueRec): Record<string, unknown> {
     labels: issue.labels.map((name) => ({ name, color: repo.labels.get(name)?.color ?? 'ededed' })),
     user: { login, id: 1, type: 'User' },
     comments: issue.comments.length,
-    created_at: new Date(1_704_067_200_000 + issue.seq * 1000).toISOString(),
-    updated_at: new Date(1_704_067_200_000 + issue.seq * 1000).toISOString(),
+    created_at: stamp,
+    updated_at: stamp,
     closed_at: issue.state === 'closed' ? new Date(1_704_067_200_000 + (issue.seq + 1) * 1000).toISOString() : null,
   };
   if (issue.isPR) {
@@ -1234,6 +1257,21 @@ function issueJson(repo: Repo, issue: IssueRec): Record<string, unknown> {
 function issueJsonCached(repo: Repo, issue: IssueRec): string {
   if (issue._json === null) issue._json = JSON.stringify(issueJson(repo, issue));
   return issue._json;
+}
+
+/**
+ * The cached serialization as UTF-8 bytes, for res.end() on the hottest read
+ * path (re-encoding the same string on every request is wasted work). The
+ * buffer is keyed to the exact string it was encoded from, so a stale buffer
+ * can never outlive an invalidation of the string cache.
+ */
+function issueJsonCachedBuf(repo: Repo, issue: IssueRec): Buffer {
+  const text = issueJsonCached(repo, issue);
+  if (issue._buf === null || issue._bufFor !== text) {
+    issue._buf = Buffer.from(text, 'utf8');
+    issue._bufFor = text;
+  }
+  return issue._buf;
 }
 
 interface RestContext {
@@ -3451,7 +3489,7 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('end', () => resolve(chunks.length === 1 ? (chunks[0] as Buffer) : Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -3472,9 +3510,50 @@ function classifyAuth(req: IncomingMessage): AuthState {
 }
 
 async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-  const url = new URL(req.url ?? '/', 'http://forge.local');
-  const path = url.pathname;
   const method = (req.method ?? 'GET').toUpperCase();
+  const rawUrl = req.url ?? '/';
+
+  if (rawUrl === '/healthz') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'X-GitHub-Request-Id': nextRequestId() });
+    res.end('{"ok":true}');
+    return;
+  }
+
+  // Fast path for the single-issue read (the hottest REST route), taken on the
+  // raw request target before URL parsing: the target must carry no query and
+  // match the route's exact shape. Anything else falls through to the general
+  // flow below, which reaches the same responses through the parsed URL (and
+  // keeps its own copy of this fast path for shapes the raw target hides,
+  // e.g. absolute-form request targets).
+  if (method === 'GET' && rawUrl.indexOf('?') === -1 && rawUrl.startsWith('/api/v3/repos/')) {
+    if (classifyAuth(req) === 'owner') {
+      const fast = /^\/api\/v3\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)$/.exec(rawUrl);
+      if (fast) {
+        let fastRepo: Repo | null = null;
+        try {
+          fastRepo = lookupRepo(decodeURIComponent(fast[1]), decodeURIComponent(fast[2]));
+        } catch {
+          fastRepo = null;
+        }
+        if (fastRepo) {
+          const fastIssue = fastRepo.issues.get(parseInt(fast[3], 10));
+          if (!fastIssue) {
+            restError(res, 404, 'Not Found');
+            return;
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'X-GitHub-Request-Id': nextRequestId(),
+          });
+          res.end(issueJsonCachedBuf(fastRepo, fastIssue));
+          return;
+        }
+      }
+    }
+  }
+
+  const url = new URL(rawUrl, 'http://forge.local');
+  const path = url.pathname;
 
   if (path === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json', 'X-GitHub-Request-Id': nextRequestId() });
@@ -3548,7 +3627,11 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
             restError(res, 404, 'Not Found');
             return;
           }
-          sendJson(res, 200, issueJsonCached(fastRepo, fastIssue));
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'X-GitHub-Request-Id': nextRequestId(),
+          });
+          res.end(issueJsonCachedBuf(fastRepo, fastIssue));
           return;
         }
       }
